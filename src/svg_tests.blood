@@ -1,0 +1,20 @@
+namespace bsvg
+
+test "rect fill" {
+    let svg = "<svg viewBox=\"0 0 10 10\"><rect x=\"2\" y=\"2\" width=\"6\" height=\"6\" fill=\"#fff\"/></svg>"
+    let r = rasterize(svg, 10u64, 10u64)
+    assert r.w == 10u64
+    assert r.rgba[0u64] == 0u8
+    let i = (5u64 * 10u64 + 5u64) * 4u64
+    assert r.rgba[i] == 255u8
+    assert r.rgba[i + 3u64] == 255u8
+}
+
+test "path triangle fill" {
+    let svg = "<svg viewBox=\"0 0 10 10\"><path d=\"M0 0 L10 0 L5 10 Z\" fill=\"#000\"/></svg>"
+    let r = rasterize(svg, 10u64, 10u64)
+    let i = (1u64 * 10u64 + 5u64) * 4u64
+    assert r.rgba[i + 3u64] == 255u8
+    let j = (9u64 * 10u64 + 0u64) * 4u64
+    assert r.rgba[j + 3u64] == 0u8
+}

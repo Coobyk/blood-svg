@@ -1,0 +1,772 @@
+namespace bsvg
+
+/// Rasterized RGBA8 image.
+pub struct Raster {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy)
+struct Col { r: f32, g: f32, b: f32, a: f32 }
+
+@derive(Copy)
+struct P2 { x: f32, y: f32 }
+
+@derive(Copy)
+struct Edge { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+@derive(Copy)
+struct Style {
+    fill: Col
+    stroke: Col
+    sw: f32
+    evenodd: bool
+    cap_round: bool
+    join_round: bool
+}
+
+fn no_col() -> Col { Col { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+
+fn default_style() -> Style {
+    Style {
+        fill: Col { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        stroke: no_col(),
+        sw: 1.0,
+        evenodd: false,
+        cap_round: false,
+        join_round: false,
+    }
+}
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
+    if c >= 97u8 && c <= 102u8 { return c - 97u8 + 10u8 }
+    if c >= 65u8 && c <= 70u8 { return c - 65u8 + 10u8 }
+    0u8
+}
+
+fn hex_byte(s: str, at: u64) -> f32 {
+    let hi = hex_digit(s.byte(at))
+    let lo = hex_digit(s.byte(at + 1u64))
+    ((hi * 16u8 + lo).to_f32()) / 255.0
+}
+
+fn parse_color(s: str) -> Col {
+    if s.len() == 0u64 || s == "none" || s == "transparent" { return no_col() }
+    if s.byte(0u64) == 35u8 {
+        if s.len() == 4u64 {
+            let r = hex_digit(s.byte(1u64)).to_f32() / 15.0
+            let g = hex_digit(s.byte(2u64)).to_f32() / 15.0
+            let b = hex_digit(s.byte(3u64)).to_f32() / 15.0
+            return Col { r, g, b, a: 1.0 }
+        }
+        if s.len() == 7u64 {
+            return Col { r: hex_byte(s, 1u64), g: hex_byte(s, 3u64), b: hex_byte(s, 5u64), a: 1.0 }
+        }
+    }
+    if s == "white" { return Col { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+    if s == "black" { return Col { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+    if s == "red" { return Col { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } }
+    if s == "green" { return Col { r: 0.0, g: 0.5, b: 0.0, a: 1.0 } }
+    if s == "blue" { return Col { r: 0.0, g: 0.0, b: 1.0, a: 1.0 } }
+    no_col()
+}
+
+fn find_from(s: str, from: u64, pat: str) -> u64 {
+    let n = s.len()
+    let m = pat.len()
+    if m == 0u64 { return from }
+    if m > n { return n }
+    let i = from
+    while i + m <= n {
+        let ok = true
+        for j in 0..m {
+            if s.byte(i + j) != pat.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Value of attribute `name` in `tag`, or None.
+fn attr(tag: str, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    loop {
+        let p = find_from(tag, i, name)
+        if p >= tag.len() { break Option.None }
+        let after = p + name.len()
+        if after + 2u64 < tag.len() && tag.byte(after) == 61u8 {
+            let q = tag.byte(after + 1u64)
+            if q == 34u8 || q == 39u8 {
+                let start = after + 2u64
+                let e = start
+                while e < tag.len() && tag.byte(e) != q { e += 1u64 }
+                break Option.Some(tag[start..e].clone())
+            }
+        }
+        i = p + 1u64
+    }
+}
+
+fn starts_with(s: str, pat: str) -> bool {
+    if pat.len() > s.len() { return false }
+    for j in 0..pat.len() {
+        if s.byte(j) != pat.byte(j) { return false }
+    }
+    true
+}
+
+fn parse_f32(s: str) -> f32 {
+    (std.num.parse_f64(s) ?? 0.0).to_f32()
+}
+
+/// Applies style attributes found on `tag` onto `st`.
+fn style_of(st: Style, tag: str) -> Style {
+    let out = st
+    let f = attr(tag, "fill")
+    if f is .Some(v) {
+        out.fill = parse_color(v)
+    }
+    let sc = attr(tag, "stroke")
+    if sc is .Some(v) {
+        out.stroke = parse_color(v)
+    }
+    let sw = attr(tag, "stroke-width")
+    if sw is .Some(v) {
+        out.sw = parse_f32(v)
+    }
+    let fr = attr(tag, "fill-rule")
+    if fr is .Some(v) {
+        out.evenodd = v == "evenodd"
+    }
+    let lc = attr(tag, "stroke-linecap")
+    if lc is .Some(v) {
+        out.cap_round = v == "round"
+    }
+    let lj = attr(tag, "stroke-linejoin")
+    if lj is .Some(v) {
+        out.join_round = v == "round"
+    }
+    out
+}
+
+// ---- path data ---------------------------------------------------------
+
+struct Cur { s: str, i: u64 }
+
+fn skip_sep(mut c: Cur) {
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b == 32u8 || b == 44u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            c.i += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn read_num(mut c: Cur) -> f32 {
+    skip_sep(mut c)
+    let n = c.s.len()
+    let j = c.i
+    let have = false
+    if j < n {
+        let b = c.s.byte(j)
+        if b == 45u8 || b == 43u8 { j += 1u64 }
+    }
+    while j < n {
+        let b = c.s.byte(j)
+        if b >= 48u8 && b <= 57u8 { j += 1u64; have = true; continue }
+        if b == 46u8 { j += 1u64; continue }
+        break
+    }
+    if !have { return 0.0 }
+    let v = parse_f32(c.s[c.i..j])
+    c.i = j
+    v
+}
+
+fn read_flag(mut c: Cur) -> f32 {
+    skip_sep(mut c)
+    if c.i >= c.s.len() { return 0.0 }
+    let b = c.s.byte(c.i)
+    c.i += 1u64
+    if b == 49u8 { 1.0 } else { 0.0 }
+}
+
+fn pdist(a: P2, b: P2) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+fn cubic_at(p0: P2, c1: P2, c2: P2, p3: P2, t: f32) -> P2 {
+    let mt = 1.0 - t
+    let a = mt * mt * mt
+    let b = 3.0 * mt * mt * t
+    let d = 3.0 * mt * t * t
+    let e = t * t * t
+    P2 {
+        x: a * p0.x + b * c1.x + d * c2.x + e * p3.x,
+        y: a * p0.y + b * c1.y + d * c2.y + e * p3.y,
+    }
+}
+
+fn flatten_cubic(mut sub: Vec<P2>, p0: P2, c1: P2, c2: P2, p3: P2) {
+    let d = pdist(p0, c1) + pdist(c1, c2) + pdist(c2, p3)
+    let n = (d * 0.5).to_u64()
+    if n < 4u64 { n = 4u64 }
+    if n > 24u64 { n = 24u64 }
+    for i in 0..n {
+        let t = (i + 1u64).to_f32() / n.to_f32()
+        sub.push(cubic_at(p0, c1, c2, p3, t))
+    }
+}
+
+fn flatten_quad(mut sub: Vec<P2>, p0: P2, c1: P2, p1: P2) {
+    let d = pdist(p0, c1) + pdist(c1, p1)
+    let n = (d * 0.5).to_u64()
+    if n < 4u64 { n = 4u64 }
+    if n > 24u64 { n = 24u64 }
+    for i in 0..n {
+        let t = (i + 1u64).to_f32() / n.to_f32()
+        let mt = 1.0 - t
+        sub.push(P2 {
+            x: mt * mt * p0.x + 2.0 * mt * t * c1.x + t * t * p1.x,
+            y: mt * mt * p0.y + 2.0 * mt * t * c1.y + t * t * p1.y,
+        })
+    }
+}
+
+/// SVG endpoint arc -> sampled points appended to `sub`.
+fn flatten_arc(mut sub: Vec<P2>, p0: P2, rx0: f32, ry0: f32, rot_deg: f32, large: bool, sweep: bool, p1: P2) {
+    if rx0 == 0.0 || ry0 == 0.0 {
+        sub.push(p1)
+        return
+    }
+    let x1 = (p0.x - p1.x) * 0.5
+    let y1 = (p0.y - p1.y) * 0.5
+    let phi = rot_deg * 3.14159265 / 180.0
+    let cp = std.f32.cos(phi)
+    let sp = std.f32.sin(phi)
+    let x1p = cp * x1 + sp * y1
+    let y1p = -sp * x1 + cp * y1
+    let rx = std.f32.abs(rx0)
+    let ry = std.f32.abs(ry0)
+    let lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0 {
+        let s = std.f32.sqrt(lam)
+        rx = rx * s
+        ry = ry * s
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let num = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p
+    if num < 0.0 { num = 0.0 }
+    let den = rx2 * y1p * y1p + ry2 * x1p * x1p
+    let co = std.f32.sqrt(num / den)
+    if large == sweep { co = -co }
+    let cxp = co * rx * y1p / ry
+    let cyp = -co * ry * x1p / rx
+    let ccx = cp * cxp - sp * cyp + (p0.x + p1.x) * 0.5
+    let ccy = sp * cxp + cp * cyp + (p0.y + p1.y) * 0.5
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let th1 = std.f32.atan2(uy, ux)
+    let dth = std.f32.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+    if !sweep && dth > 0.0 { dth -= 6.2831853 }
+    if sweep && dth < 0.0 { dth += 6.2831853 }
+    let n = (std.f32.abs(dth) * std.f32.max(rx, ry) * 0.5).to_u64()
+    if n < 4u64 { n = 4u64 }
+    if n > 32u64 { n = 32u64 }
+    let _ = th1
+    for i in 0..n {
+        let a = th1 + dth * ((i + 1u64).to_f32() / n.to_f32())
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        sub.push(P2 {
+            x: ccx + cp * rx * ca - sp * ry * sa,
+            y: ccy + sp * rx * ca + cp * ry * sa,
+        })
+    }
+}
+
+/// Parses an SVG path `d` string into flattened polylines.
+fn flatten_path(d: str, mut subs: Vec<Vec<P2>>) {
+    let c = Cur { s: d.clone(), i: 0u64 }
+    let n = d.len()
+    let cmd: u8 = 0u8
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let lcx: f32 = 0.0
+    let lcy: f32 = 0.0
+    let prev: u8 = 0u8
+    let cur: Vec<P2> = []
+    while true {
+        skip_sep(mut c)
+        if c.i >= n { break }
+        let b = d.byte(c.i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            cmd = b
+            c.i += 1u64
+        } else if cmd == 0u8 {
+            break
+        }
+        let rel = cmd >= 97u8
+        let base = if rel { cmd - 32u8 } else { cmd }
+        if base == 77u8 {
+            let x = read_num(mut c)
+            let y = read_num(mut c)
+            if rel { x += cx; y += cy }
+            if cur.len() > 0u64 { subs.push(cur) }
+            cur = []
+            cur.push(P2 { x, y })
+            cx = x; cy = y; sx = x; sy = y
+            cmd = if rel { 108u8 } else { 76u8 }
+            prev = 77u8
+            continue
+        }
+        if base == 90u8 {
+            cur.push(P2 { x: sx, y: sy })
+            if cur.len() > 0u64 { subs.push(cur) }
+            cur = []
+            cx = sx; cy = sy
+            prev = 90u8
+            continue
+        }
+        if base == 76u8 {
+            let x = read_num(mut c)
+            let y = read_num(mut c)
+            if rel { x += cx; y += cy }
+            cur.push(P2 { x, y })
+            cx = x; cy = y
+            prev = 76u8
+            continue
+        }
+        if base == 72u8 {
+            let x = read_num(mut c)
+            if rel { x += cx }
+            cur.push(P2 { x, y: cy })
+            cx = x
+            prev = 72u8
+            continue
+        }
+        if base == 86u8 {
+            let y = read_num(mut c)
+            if rel { y += cy }
+            cur.push(P2 { x: cx, y })
+            cy = y
+            prev = 86u8
+            continue
+        }
+        if base == 67u8 {
+            let x1 = read_num(mut c); let y1 = read_num(mut c)
+            let x2 = read_num(mut c); let y2 = read_num(mut c)
+            let x = read_num(mut c); let y = read_num(mut c)
+            if rel { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy }
+            flatten_cubic(mut cur, P2 { x: cx, y: cy }, P2 { x: x1, y: y1 }, P2 { x: x2, y: y2 }, P2 { x, y })
+            lcx = x2; lcy = y2
+            cx = x; cy = y
+            prev = 67u8
+            continue
+        }
+        if base == 83u8 {
+            let x2 = read_num(mut c); let y2 = read_num(mut c)
+            let x = read_num(mut c); let y = read_num(mut c)
+            if rel { x2 += cx; y2 += cy; x += cx; y += cy }
+            let c1x = cx
+            let c1y = cy
+            if prev == 67u8 || prev == 83u8 {
+                c1x = 2.0 * cx - lcx
+                c1y = 2.0 * cy - lcy
+            }
+            flatten_cubic(mut cur, P2 { x: cx, y: cy }, P2 { x: c1x, y: c1y }, P2 { x: x2, y: y2 }, P2 { x, y })
+            lcx = x2; lcy = y2
+            cx = x; cy = y
+            prev = 83u8
+            continue
+        }
+        if base == 81u8 {
+            let x1 = read_num(mut c); let y1 = read_num(mut c)
+            let x = read_num(mut c); let y = read_num(mut c)
+            if rel { x1 += cx; y1 += cy; x += cx; y += cy }
+            flatten_quad(mut cur, P2 { x: cx, y: cy }, P2 { x: x1, y: y1 }, P2 { x, y })
+            lcx = x1; lcy = y1
+            cx = x; cy = y
+            prev = 81u8
+            continue
+        }
+        if base == 84u8 {
+            let x = read_num(mut c); let y = read_num(mut c)
+            if rel { x += cx; y += cy }
+            let c1x = cx
+            let c1y = cy
+            if prev == 81u8 || prev == 84u8 {
+                c1x = 2.0 * cx - lcx
+                c1y = 2.0 * cy - lcy
+            }
+            flatten_quad(mut cur, P2 { x: cx, y: cy }, P2 { x: c1x, y: c1y }, P2 { x, y })
+            cx = x; cy = y
+            prev = 84u8
+            continue
+        }
+        if base == 65u8 {
+            let rx = read_num(mut c)
+            let ry = read_num(mut c)
+            let rot = read_num(mut c)
+            let large = read_flag(mut c) > 0.5
+            let sweep = read_flag(mut c) > 0.5
+            let x = read_num(mut c)
+            let y = read_num(mut c)
+            if rel { x += cx; y += cy }
+            flatten_arc(mut cur, P2 { x: cx, y: cy }, rx, ry, rot, large, sweep, P2 { x, y })
+            cx = x; cy = y
+            prev = 65u8
+            continue
+        }
+        break
+    }
+    if cur.len() > 0u64 { subs.push(cur) }
+}
+
+// ---- scanline fill -----------------------------------------------------
+
+fn add_span(mut cov: Vec<f32>, xa: f32, xb: f32) {
+    let w = cov.len().to_f32()
+    let a = xa
+    let b = xb
+    if a < 0.0 { a = 0.0 }
+    if b > w { b = w }
+    if b <= a { return }
+    let ia = std.f32.floor(a).to_u64()
+    let ib = std.f32.ceil(b).to_u64()
+    if ib > cov.len() { ib = cov.len() }
+    let i = ia
+    while i < ib {
+        let l = std.f32.max(a, i.to_f32())
+        let r = std.f32.min(b, (i + 1u64).to_f32())
+        if r > l { cov[i] = cov[i] + (r - l) }
+        i += 1u64
+    }
+}
+
+fn blend(mut buf: Vec<u8>, w: u64, x: u64, y: u64, col: Col, a: f32) {
+    if a <= 0.0 { return }
+    let i = (y * w + x) * 4u64
+    let da = buf[i + 3u64].to_f32() / 255.0
+    let oa = a + da * (1.0 - a)
+    if oa <= 0.0 { return }
+    let inv = 1.0 - a
+    let r = (col.r * a + (buf[i].to_f32() / 255.0) * da * inv) / oa
+    let g = (col.g * a + (buf[i + 1u64].to_f32() / 255.0) * da * inv) / oa
+    let b = (col.b * a + (buf[i + 2u64].to_f32() / 255.0) * da * inv) / oa
+    buf[i] = (r * 255.0 + 0.5).to_u8()
+    buf[i + 1u64] = (g * 255.0 + 0.5).to_u8()
+    buf[i + 2u64] = (b * 255.0 + 0.5).to_u8()
+    buf[i + 3u64] = (oa * 255.0 + 0.5).to_u8()
+}
+
+/// Scanline fill (4 vertical sub-samples, exact horizontal coverage).
+fn fill_edges(mut buf: Vec<u8>, w: u64, h: u64, edges: Vec<Edge>, col: Col, evenodd: bool) {
+    if col.a <= 0.0 || edges.len() == 0u64 { return }
+    let ymin: f32 = 1.0e9
+    let ymax: f32 = -1.0e9
+    for i in 0..edges.len() {
+        let e = edges[i]
+        ymin = std.f32.min(ymin, std.f32.min(e.y0, e.y1))
+        ymax = std.f32.max(ymax, std.f32.max(e.y0, e.y1))
+    }
+    if ymin < 0.0 { ymin = 0.0 }
+    if ymax > h.to_f32() { ymax = h.to_f32() }
+    let y0i = std.f32.floor(ymin).to_i64()
+    let y1i = std.f32.ceil(ymax).to_i64()
+    if y0i >= y1i { return }
+    let cov: Vec<f32> = Vec.filled<f32>(w, 0.0)
+    let xs: Vec<f32> = Vec.with_capacity<f32>(64)
+    let ds: Vec<f32> = Vec.with_capacity<f32>(64)
+    let yi = y0i
+    while yi < y1i {
+        if yi >= 0 {
+            for x in 0..w { cov[x] = 0.0 }
+            for s in 0..4u64 {
+                let y = yi.to_f32() + (s.to_f32() + 0.5) * 0.25
+                xs.clear()
+                ds.clear()
+                for k in 0..edges.len() {
+                    let e = edges[k]
+                    let a = e.y0
+                    let b = e.y1
+                    let down = false
+                    if a <= y && b > y { down = true }
+                    else if b <= y && a > y { down = false }
+                    else { continue }
+                    let t = (y - a) / (b - a)
+                    let x = e.x0 + (e.x1 - e.x0) * t
+                    xs.push(x)
+                    ds.push(if down { 1.0 } else { -1.0 })
+                    let j = xs.len() - 1u64
+                    while j > 0u64 && xs[j - 1u64] > xs[j] {
+                        let tx = xs[j - 1u64]
+                        xs[j - 1u64] = xs[j]
+                        xs[j] = tx
+                        let td = ds[j - 1u64]
+                        ds[j - 1u64] = ds[j]
+                        ds[j] = td
+                        j -= 1u64
+                    }
+                }
+                if evenodd {
+                    let k = 0u64
+                    while k + 1u64 < xs.len() {
+                        add_span(mut cov, xs[k], xs[k + 1u64])
+                        k += 2u64
+                    }
+                } else {
+                    let wind: i64 = 0
+                    let start: f32 = 0.0
+                    for k in 0..xs.len() {
+                        let prevw = wind
+                        wind += ds[k].to_i64()
+                        if prevw == 0 && wind != 0 {
+                            start = xs[k]
+                        } else if prevw != 0 && wind == 0 {
+                            add_span(mut cov, start, xs[k])
+                        }
+                    }
+                }
+            }
+            for x in 0..w {
+                let a = cov[x] * 0.25 * col.a
+                if a > 0.0 { blend(mut buf, w, x, yi.to_u64(), col, a) }
+            }
+        }
+        yi += 1
+    }
+}
+
+// ---- geometry ----------------------------------------------------------
+
+fn add_circle(mut edges: Vec<Edge>, cx: f32, cy: f32, r: f32) {
+    let n: u64 = 12u64
+    let px = cx + r
+    let py = cy
+    for i in 1..(n + 1u64) {
+        let a = i.to_f32() * 6.2831853 / n.to_f32()
+        let nx = cx + r * std.f32.cos(a)
+        let ny = cy + r * std.f32.sin(a)
+        edges.push(Edge { x0: px, y0: py, x1: nx, y1: ny })
+        px = nx
+        py = ny
+    }
+}
+
+fn add_poly_fill(mut edges: Vec<Edge>, poly: Vec<P2>) {
+    let n = poly.len()
+    if n < 2u64 { return }
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        edges.push(Edge { x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+    }
+}
+
+fn stroke_edges(mut edges: Vec<Edge>, subs: Vec<Vec<P2>>, hw: f32, cap_round: bool) {
+    for si in 0..subs.len() {
+        let sub = subs[si]
+        let n = sub.len()
+        if n < 2u64 { continue }
+        for k in 0..(n - 1u64) {
+            let a = sub[k]
+            let b = sub[k + 1u64]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let len = std.f32.sqrt(dx * dx + dy * dy)
+            if len < 0.00001 { continue }
+            let nx = -dy / len * hw
+            let ny = dx / len * hw
+            let p0 = P2 { x: a.x + nx, y: a.y + ny }
+            let p1 = P2 { x: b.x + nx, y: b.y + ny }
+            let p2 = P2 { x: b.x - nx, y: b.y - ny }
+            let p3 = P2 { x: a.x - nx, y: a.y - ny }
+            edges.push(Edge { x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y })
+            edges.push(Edge { x0: p1.x, y0: p1.y, x1: p2.x, y1: p2.y })
+            edges.push(Edge { x0: p2.x, y0: p2.y, x1: p3.x, y1: p3.y })
+            edges.push(Edge { x0: p3.x, y0: p3.y, x1: p0.x, y1: p0.y })
+        }
+        for k in 1..(n - 1u64) {
+            add_circle(mut edges, sub[k].x, sub[k].y, hw)
+        }
+        let closed = pdist(sub[0], sub[n - 1u64]) < 0.01
+        if !closed && cap_round {
+            add_circle(mut edges, sub[0].x, sub[0].y, hw)
+            add_circle(mut edges, sub[n - 1u64].x, sub[n - 1u64].y, hw)
+        }
+    }
+}
+
+fn attr_f(tag: str, name: str) -> f32 {
+    match attr(tag, name) {
+        .Some(v) => parse_f32(v)
+        .None => 0.0
+    }
+}
+
+fn draw_subs(mut buf: Vec<u8>, w: u64, h: u64, subs: Vec<Vec<P2>>, st: Style, vbx: f32, vby: f32, vbw: f32, vbh: f32) {
+    let sc = std.f32.min(w.to_f32() / vbw, h.to_f32() / vbh)
+    let ox = (w.to_f32() - vbw * sc) * 0.5
+    let oy = (h.to_f32() - vbh * sc) * 0.5
+    let dsubs: Vec<Vec<P2>> = []
+    for si in 0..subs.len() {
+        let sub = subs[si]
+        let dsub: Vec<P2> = []
+        for i in 0..sub.len() {
+            let p = sub[i]
+            dsub.push(P2 { x: (p.x - vbx) * sc + ox, y: (p.y - vby) * sc + oy })
+        }
+        dsubs.push(dsub)
+    }
+    if st.fill.a > 0.0 {
+        let edges: Vec<Edge> = []
+        for i in 0..dsubs.len() {
+            add_poly_fill(mut edges, dsubs[i])
+        }
+        fill_edges(mut buf, w, h, edges, st.fill, st.evenodd)
+    }
+    if st.stroke.a > 0.0 && st.sw > 0.0 {
+        let edges: Vec<Edge> = []
+        stroke_edges(mut edges, dsubs, st.sw * sc * 0.5, st.cap_round)
+        fill_edges(mut buf, w, h, edges, st.stroke, false)
+    }
+}
+
+fn circle_subs(cx: f32, cy: f32, r: f32) -> Vec<Vec<P2>> {
+    let sub: Vec<P2> = []
+    let n: u64 = 32u64
+    for i in 0..n {
+        let a = i.to_f32() * 6.2831853 / n.to_f32()
+        sub.push(P2 { x: cx + r * std.f32.cos(a), y: cy + r * std.f32.sin(a) })
+    }
+    let out: Vec<Vec<P2>> = []
+    out.push(sub)
+    out
+}
+
+fn rect_subs(x: f32, y: f32, ww: f32, hh: f32) -> Vec<Vec<P2>> {
+    let sub: Vec<P2> = []
+    sub.push(P2 { x: x, y: y })
+    sub.push(P2 { x: x + ww, y: y })
+    sub.push(P2 { x: x + ww, y: y + hh })
+    sub.push(P2 { x: x, y: y + hh })
+    let out: Vec<Vec<P2>> = []
+    out.push(sub)
+    out
+}
+
+/// Rasterizes an SVG document into an RGBA8 image of `w` x `h` pixels.
+pub fn rasterize(svg: str, w: u64, h: u64) -> Raster {
+    let buf: Vec<u8> = []
+    for _ in 0..(w * h * 4u64) { buf.push(0u8) }
+    let st = default_style()
+    let stack: Vec<Style> = []
+    let vbx: f32 = 0.0
+    let vby: f32 = 0.0
+    let vbw: f32 = w.to_f32()
+    let vbh: f32 = h.to_f32()
+    let i: u64 = 0u64
+    let n = svg.len()
+    while i < n {
+        if svg.byte(i) == 60u8 {
+            let e = find_from(svg, i, ">")
+            if e > i + 1u64 {
+                let tag = svg[i + 1u64..e]
+                if tag.len() > 0u64 {
+                    let c0 = tag.byte(0u64)
+                    if c0 == 47u8 {
+                        if stack.len() > 0u64 {
+                            st = stack[stack.len() - 1u64]
+                            let _ = stack.pop() ?? st
+                        }
+                    } else if starts_with(tag, "svg") {
+                        let vb = attr(tag, "viewBox")
+                        if vb is .Some(v) {
+                            let cc = Cur { s: v, i: 0u64 }
+                            vbx = read_num(mut cc)
+                            vby = read_num(mut cc)
+                            vbw = read_num(mut cc)
+                            vbh = read_num(mut cc)
+                            if vbw <= 0.0 { vbw = w.to_f32() }
+                            if vbh <= 0.0 { vbh = h.to_f32() }
+                        }
+                        st = style_of(st, tag)
+                    } else if starts_with(tag, "g") {
+                        stack.push(st)
+                        st = style_of(st, tag)
+                    } else if starts_with(tag, "path") {
+                        let d = attr(tag, "d")
+                        if d is .Some(ds) {
+                            let s2 = style_of(st, tag)
+                            let subs: Vec<Vec<P2>> = []
+                            flatten_path(ds, mut subs)
+                            draw_subs(mut buf, w, h, subs, s2, vbx, vby, vbw, vbh)
+                        }
+                    } else if starts_with(tag, "circle") {
+                        let cx = attr_f(tag, "cx")
+                        let cy = attr_f(tag, "cy")
+                        let r = attr_f(tag, "r")
+                        let s2 = style_of(st, tag)
+                        draw_subs(mut buf, w, h, circle_subs(cx, cy, r), s2, vbx, vby, vbw, vbh)
+                    } else if starts_with(tag, "rect") {
+                        let rx = attr_f(tag, "x")
+                        let ry = attr_f(tag, "y")
+                        let rw = attr_f(tag, "width")
+                        let rh = attr_f(tag, "height")
+                        let s2 = style_of(st, tag)
+                        draw_subs(mut buf, w, h, rect_subs(rx, ry, rw, rh), s2, vbx, vby, vbw, vbh)
+                    }
+                }
+            }
+            i = e + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    Raster { w, h, rgba: buf }
+}
+
+/// Rasterizes `svg` to `w` x `h`, leaving a transparent `margin`-pixel border on every side.
+pub fn rasterize_padded(svg: str, w: u64, h: u64, margin: u64) -> Raster {
+    if margin * 2u64 >= w || margin * 2u64 >= h { return rasterize(svg, w, h) }
+    let iw = w - margin * 2u64
+    let ih = h - margin * 2u64
+    let inner = rasterize(svg, iw, ih)
+    let out: Vec<u8> = []
+    for _ in 0..(w * h * 4u64) { out.push(0u8) }
+    for y in 0..ih {
+        for x in 0..iw {
+            let si = (y * iw + x) * 4u64
+            let di = ((y + margin) * w + (x + margin)) * 4u64
+            out[di] = inner.rgba[si]
+            out[di + 1u64] = inner.rgba[si + 1u64]
+            out[di + 2u64] = inner.rgba[si + 2u64]
+            out[di + 3u64] = inner.rgba[si + 3u64]
+        }
+    }
+    Raster { w, h, rgba: out }
+}
+
+
+
+
+
+
+
+
