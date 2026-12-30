@@ -175,6 +175,7 @@ fn read_num(mut c: Cur) -> f32 {
     let n = c.s.len()
     let j = c.i
     let have = false
+    let dot = false
     if j < n {
         let b = c.s.byte(j)
         if b == 45u8 || b == 43u8 { j += 1u64 }
@@ -182,7 +183,12 @@ fn read_num(mut c: Cur) -> f32 {
     while j < n {
         let b = c.s.byte(j)
         if b >= 48u8 && b <= 57u8 { j += 1u64; have = true; continue }
-        if b == 46u8 { j += 1u64; continue }
+        if b == 46u8 {
+            if dot { break }
+            dot = true
+            j += 1u64
+            continue
+        }
         break
     }
     if !have { return 0.0 }
